@@ -1,0 +1,62 @@
+{
+  "tests/test_animation.py": {
+    "mtime": 1796996518.633934,
+    "seen": 1796996751.2393866,
+    "ast_hash": "b43763c3945f1ce6be6569ffeaeceb0a",
+    "semantic_hash": "b43763c3945f1ce6be6569ffeaeceb0a"
+  },
+  "tests/test_io.py": {
+    "mtime": 1796996538.6527689,
+    "seen": 1796996751.2394052,
+    "ast_hash": "7ca6210b527cc73f177dd69a1f6fb176",
+    "semantic_hash": "7ca6210b527cc73f177dd69a1f6fb176"
+  },
+  "visualizador3d/__init__.py": {
+    "mtime": 1796996518.3364584,
+    "seen": 1796996751.2394106,
+    "ast_hash": "c3a6f9c36e1f4602c28ffdff0e02df55",
+    "semantic_hash": "c3a6f9c36e1f4602c28ffdff0e02df55"
+  },
+  "visualizador3d/__main__.py": {
+    "mtime": 1796996518.3818424,
+    "seen": 1796996751.239414,
+    "ast_hash": "1727d60b42eddf14b1b368afcfa78040",
+    "semantic_hash": "1727d60b42eddf14b1b368afcfa78040"
+  },
+  "visualizador3d/animation.py": {
+    "mtime": 1796996387.604849,
+    "seen": 1796996751.239417,
+    "ast_hash": "bec09105a5db68c32b71935289b75e7d",
+    "semantic_hash": "bec09105a5db68c32b71935289b75e7d"
+  },
+  "visualizador3d/app.py": {
+    "mtime": 1796996575.7156372,
+    "seen": 1796996751.2394195,
+    "ast_hash": "9b8fc3adadc624f5a564302b31a87f58",
+    "semantic_hash": "9b8fc3adadc624f5a564302b31a87f58"
+  },
+  "visualizador3d/exporter.py": {
+    "mtime": 1796996415.7966335,
+    "seen": 1796996751.2394218,
+    "ast_hash": "5055c751beafa37d19c2e444bd05b880",
+    "semantic_hash": "5055c751beafa37d19c2e444bd05b880"
+  },
+  "visualizador3d/loader.py": {
+    "mtime": 1796996397.5744665,
+    "seen": 1796996751.2394242,
+    "ast_hash": "c7478fe24a8f03ad487aadeee64e3a11",
+    "semantic_hash": "c7478fe24a8f03ad487aadeee64e3a11"
+  },
+  "README.md": {
+    "mtime": 1796996596.578237,
+    "seen": 1796996751.2394266,
+    "ast_hash": "2e65439d984e7a93cfb44f76ae50a2ca",
+    "semantic_hash": "2e65439d984e7a93cfb44f76ae50a2ca"
+  },
+  "requirements.txt": {
+    "mtime": 1796996518.4270551,
+    "seen": 1796996751.2394288,
+    "ast_hash": "20679022e8b73eed8cf9f2f692b97a8b",
+    "semantic_hash": "20679022e8b73eed8cf9f2f692b97a8b"
+  }
+}
