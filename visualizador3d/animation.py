@@ -64,6 +64,9 @@ class AnimationConfig:
     camera_mode: CameraMode = CameraMode.FIXED
     rotation: RotationSettings = field(default_factory=RotationSettings)
     trajectory: list[CameraPose] = field(default_factory=list)
+    # Colocación de las piezas en cada vista clave: {id de nodo: Placement}. Con
+    # menos de 2 vistas las piezas se quedan donde están.
+    piece_views: list[dict] = field(default_factory=list)
     transform: TransformSettings = field(default_factory=TransformSettings)
 
     @property
@@ -179,6 +182,43 @@ def rotation_camera(
 
 
 # --------------------------------------------------------------------------- #
+# Cámara: vistas estándar
+# --------------------------------------------------------------------------- #
+# nombre -> (dirección desde el objeto hacia la cámara, vector "arriba").
+# Z es la vertical (el suelo es Z=0) y el frente mira hacia -Y.
+STANDARD_VIEWS: dict[str, tuple[Vec3, Vec3]] = {
+    "Frontal": ((0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
+    "Trasera": ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+    "Lateral derecha": ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    "Lateral izquierda": ((-1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    "Superior": ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),
+    "Inferior": ((0.0, 0.0, -1.0), (0.0, -1.0, 0.0)),
+    "Isométrica": ((1.0, -1.0, 1.0), (0.0, 0.0, 1.0)),
+}
+
+
+def standard_view_camera(name: str, focal_point: Vec3, distance: float) -> CameraPose:
+    """Cámara de la vista estándar ``name`` mirando a ``focal_point``."""
+    direction, up = STANDARD_VIEWS[name]
+    focal = np.asarray(focal_point, float)
+    position = focal + distance * _normalize(np.asarray(direction, float))
+    return CameraPose(tuple(position), tuple(focal), up)
+
+
+def is_standard_view(pose: CameraPose, name: str) -> bool:
+    """Si ``pose`` conserva la orientación de la vista ``name`` (desplazar o
+    acercar la cámara no la cambia; rotarla sí)."""
+    direction, up = (_normalize(np.asarray(v, float)) for v in STANDARD_VIEWS[name])
+    current = _normalize(np.asarray(pose.position, float) - np.asarray(pose.focal_point, float))
+    # Solo importa la parte de "arriba" perpendicular a la dirección de vista.
+    up = _normalize(up - (up @ direction) * direction)
+    current_up = np.asarray(pose.view_up, float)
+    current_up = _normalize(current_up - (current_up @ current) * current)
+    return bool(np.allclose(current, direction, atol=1e-3)
+                and np.allclose(current_up, up, atol=1e-3))
+
+
+# --------------------------------------------------------------------------- #
 # Cámara: trayectoria por vistas capturadas
 # --------------------------------------------------------------------------- #
 def _normalize(v: np.ndarray) -> np.ndarray:
@@ -234,12 +274,18 @@ def trajectory_camera(keyframes: list[CameraPose], t: float) -> CameraPose:
     tramos, con aceleración y frenado suaves en cada vista."""
     if len(keyframes) < 2:
         raise ValueError("La trayectoria necesita al menos 2 vistas.")
+    i, local = keyframe_segment(len(keyframes), t)
+    return interpolate_pose(keyframes[i], keyframes[i + 1], local)
+
+
+def keyframe_segment(count: int, t: float) -> tuple[int, float]:
+    """Tramo (entre las vistas ``i`` e ``i + 1``) y avance suavizado en él. Lo
+    usan la cámara y las piezas, para que lleguen juntas a cada vista."""
     t = min(max(t, 0.0), 1.0)
-    segments = len(keyframes) - 1
+    segments = count - 1
     scaled = t * segments
     i = min(int(scaled), segments - 1)
-    local = _smoothstep(scaled - i)
-    return interpolate_pose(keyframes[i], keyframes[i + 1], local)
+    return i, _smoothstep(scaled - i)
 
 
 # --------------------------------------------------------------------------- #
@@ -260,6 +306,22 @@ def rotation_matrix_xyz(angles_deg: np.ndarray) -> np.ndarray:
     Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
     Rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
     return Rz @ Ry @ Rx
+
+
+def interpolate_rotation(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+    """Rotación 3x3 intermedia entre ``a`` y ``b``, por el giro más corto."""
+    rel = a.T @ b
+    angle = math.acos(max(-1.0, min(1.0, (np.trace(rel) - 1.0) / 2.0)))
+    if angle < 1e-9:
+        return b
+    if math.pi - angle > 1e-4:
+        axis = np.array([rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]])
+    else:  # media vuelta: la parte antisimétrica se anula; rel + I = 2·eje·ejeᵀ
+        columns = rel + np.eye(3)
+        axis = columns[:, int(np.argmax(np.linalg.norm(columns, axis=0)))]
+    x, y, z = _normalize(axis)
+    k = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    return a @ (np.eye(3) + math.sin(t * angle) * k + (1 - math.cos(t * angle)) * (k @ k))
 
 
 def transform_matrix(settings: TransformSettings, center: np.ndarray, t: float) -> np.ndarray:

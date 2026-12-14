@@ -12,9 +12,11 @@ import numpy as np
 import pyvista as pv
 import vtk
 from pyvistaqt import QtInteractor
-from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtCore import QEvent, QItemSelectionModel, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QListWidget,
     QMainWindow,
@@ -45,6 +48,7 @@ from PySide6.QtWidgets import (
 )
 
 from .animation import (
+    STANDARD_VIEWS,
     AnimationConfig,
     CameraMode,
     CameraPose,
@@ -52,6 +56,9 @@ from .animation import (
     TransformSettings,
     bounds_center,
     closest_point_on_axis,
+    is_standard_view,
+    linear_time,
+    standard_view_camera,
 )
 from .exporter import (
     ExportCancelled,
@@ -60,8 +67,20 @@ from .exporter import (
     export_animation,
     render_single_frame,
 )
+from .history import History
 from .loader import file_dialog_filter, list_sequence, load_mesh, load_pieces
-from .scene import Placement, Scene, SceneNode, node_from_pieces
+from .scene import (
+    Placement,
+    Scene,
+    SceneNode,
+    ViewKeyframe,
+    frustum_touches,
+    move_nodes,
+    node_from_pieces,
+    nodes_bounds,
+    same_placement,
+    side_offset,
+)
 
 EMPTY_MESSAGE = (
     "No hay modelos cargados\n\n"
@@ -70,10 +89,14 @@ EMPTY_MESSAGE = (
 HIDDEN_MESSAGE = "Todos los objetos están ocultos\n\nMárcalos en la lista de la escena"
 THUMB_MAX_W, THUMB_MAX_H = 400, 260
 NODE_ID_ROLE = Qt.UserRole + 1
+FREE_VIEW = "Libre"
+# Los cambios seguidos de un mismo control (p. ej. mantener pulsada la flecha de
+# un número) se juntan en un solo paso del historial.
+HISTORY_DELAY_MS = 400
 
 
-def _fmt_vec(v) -> str:
-    return "(" + ", ".join(f"{x:.2f}" for x in v) + ")"
+def _view_name(pose: CameraPose) -> str:
+    return next((n for n in STANDARD_VIEWS if is_standard_view(pose, n)), FREE_VIEW)
 
 
 def _is_dark(color: str) -> bool:
@@ -203,8 +226,8 @@ class MainWindow(QMainWindow):
 
         self.scene = Scene()
         self.actors: dict[int, object] = {}  # id de pieza -> actor del visor
-        self.selected_id: int | None = None
-        self.trajectory: list[CameraPose] = []
+        self.selected_ids: list[int] = []  # en el orden de la lista
+        self.views: list[ViewKeyframe] = []
         # Control para mover/rotar con el mouse sobre el objeto seleccionado.
         self.gizmo = None
         self.gizmo_rest: dict[int, np.ndarray] = {}
@@ -218,6 +241,11 @@ class MainWindow(QMainWindow):
         self.thumb_timer.setSingleShot(True)
         self.thumb_timer.setInterval(250)
         self.thumb_timer.timeout.connect(self._update_thumbnail)
+        self.history_timer = QTimer(self)
+        self.history_timer.setSingleShot(True)
+        self.history_timer.setInterval(HISTORY_DELAY_MS)
+        self.history_timer.timeout.connect(self._commit_history)
+        self._build_toolbar()
 
         splitter = QSplitter(Qt.Horizontal)
         self.viewer = QtInteractor(splitter)
@@ -226,6 +254,9 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.viewer.interactor)
         # Clic (sin arrastrar) sobre una pieza del visor: la selecciona.
         self._press_pos = None
+        # Ctrl + arrastrar: esquina inicial del área de selección y su recuadro.
+        self._area_start = None
+        self._area_actor = None
         self.viewer.interactor.installEventFilter(self)
 
         panel = QWidget()
@@ -234,6 +265,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._build_object_group())
         layout.addWidget(self._build_appearance_group())
         layout.addWidget(self._build_camera_group())
+        layout.addWidget(self._build_views_group())
         layout.addWidget(self._build_transform_group())
         layout.addWidget(self._build_preview_group())
         layout.addWidget(self._build_export_group())
@@ -254,14 +286,33 @@ class MainWindow(QMainWindow):
 
         self._update_camera_widgets()
         self._connect_settings_signals()
-        # Actualiza la miniatura en modo de cámara fija al soltar el mouse.
-        self.viewer.iren.add_observer("EndInteractionEvent", lambda *_: self._schedule_thumbnail())
         self._rebuild_viewer()
         self._refresh_tree()
+        self.history = History(self._capture_state())
+        self._update_history_actions()
+        # Que Ctrl+Z dentro de un campo numérico deshaga el último cambio de la
+        # escena y no solo el texto del campo.
+        for box in panel.findChildren(QAbstractSpinBox):
+            box.installEventFilter(self)
 
     # ------------------------------------------------------------------ #
     # Construcción del panel
     # ------------------------------------------------------------------ #
+    def _build_toolbar(self) -> None:
+        bar = self.addToolBar("Edición")
+        bar.setMovable(False)
+        bar.setContextMenuPolicy(Qt.PreventContextMenu)
+        self.undo_action = QAction("↶ Deshacer", self)
+        self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
+        self.undo_action.setToolTip("Deshacer el último cambio (Ctrl+Z)")
+        self.undo_action.triggered.connect(self._undo)
+        self.redo_action = QAction("↷ Rehacer", self)
+        self.redo_action.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        self.redo_action.setToolTip("Rehacer el cambio deshecho (Ctrl+Y)")
+        self.redo_action.triggered.connect(self._redo)
+        bar.addAction(self.undo_action)
+        bar.addAction(self.redo_action)
+
     def _build_scene_group(self) -> QGroupBox:
         box = QGroupBox("1. Escena")
         lay = QVBoxLayout(box)
@@ -281,24 +332,34 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.model_info)
 
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Objetos (casilla = visible)"])
+        self.tree.setHeaderLabels(["Objetos (casilla = visible)", "Bloquear"])
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.tree.setMinimumHeight(150)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.itemChanged.connect(self._on_tree_item_changed)
         self.tree.itemSelectionChanged.connect(self._on_tree_selection)
         lay.addWidget(self.tree)
         hint = QLabel("Haz clic en una pieza, en el visor o en la lista, para moverla por separado. "
-                      "Selecciona el grupo en la lista para mover todo junto.")
+                      "Selecciona el grupo en la lista para mover todo junto. "
+                      "Con Shift + clic seleccionas varios, y con Ctrl + arrastrar en el visor, "
+                      "todos los que toque el área. "
+                      "Lo bloqueado se ve y se exporta, pero no se puede editar.")
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
         btns = QHBoxLayout()
         self.duplicate_btn = QPushButton("Duplicar")
         self.duplicate_btn.clicked.connect(self._duplicate_selected)
+        self.lock_btn = QPushButton("Bloquear")
+        self.lock_btn.setToolTip("Bloquea o desbloquea lo seleccionado en la lista")
+        self.lock_btn.clicked.connect(self._toggle_lock_selected)
         self.delete_btn = QPushButton("Eliminar")
         self.delete_btn.clicked.connect(self._delete_selected)
         self.clear_btn = QPushButton("Vaciar escena")
         self.clear_btn.clicked.connect(self._clear_scene)
-        for b in (self.duplicate_btn, self.delete_btn, self.clear_btn):
+        for b in (self.duplicate_btn, self.lock_btn, self.delete_btn, self.clear_btn):
             btns.addWidget(b)
         lay.addLayout(btns)
         return box
@@ -319,7 +380,8 @@ class MainWindow(QMainWindow):
         grid = QGridLayout()
         for c, text in enumerate(["", "X", "Y", "Z"]):
             grid.addWidget(QLabel(f"<b>{text}</b>"), 0, c, alignment=Qt.AlignCenter)
-        grid.addWidget(QLabel("Posición"), 1, 0)
+        self.pos_label = QLabel("Posición")
+        grid.addWidget(self.pos_label, 1, 0)
         self.pos_row = Vec3Row(grid, 1, 1, 0.0, -1e5, 1e5, 0.1)
         grid.addWidget(QLabel("Rotación (°)"), 2, 0)
         self.rot_row = Vec3Row(grid, 2, 1, 0.0, -3600.0, 3600.0, 15.0)
@@ -363,6 +425,7 @@ class MainWindow(QMainWindow):
         self.show_ground = QCheckBox("Mostrar suelo en el visor (no se exporta)")
         self.show_ground.setChecked(True)
         self.show_ground.toggled.connect(self._update_ground)
+        self.show_ground.toggled.connect(lambda *_: self._schedule_commit())
         form.addRow("Fondo:", self.bg_color)
         form.addRow(self.transparent_bg)
         form.addRow("Color por defecto:", self.model_color)
@@ -374,9 +437,26 @@ class MainWindow(QMainWindow):
         box = QGroupBox("4. Cámara")
         lay = QVBoxLayout(box)
 
+        view_row = QHBoxLayout()
+        view_row.addWidget(QLabel("Vista:"))
+        self.view_combo = QComboBox()
+        self.view_combo.addItems([FREE_VIEW, *STANDARD_VIEWS])
+        self.view_combo.setToolTip("Orienta la cámara del visor y encuadra la escena. "
+                                   "Al rotar con el mouse vuelve a «Libre».")
+        # «activated» también se emite al volver a elegir la misma vista, útil
+        # para encuadrar de nuevo después de desplazarse.
+        self.view_combo.activated.connect(lambda *_: self._apply_view(self.view_combo.currentText()))
+        view_row.addWidget(self.view_combo, 1)
+        lay.addLayout(view_row)
+        mouse_hint = QLabel("En el visor: clic izquierdo + arrastrar = rotar; Shift + clic izquierdo + "
+                            "arrastrar = desplazar; Ctrl + clic izquierdo + arrastrar = área de selección; "
+                            "rueda = acercar o alejar.")
+        mouse_hint.setWordWrap(True)
+        lay.addWidget(mouse_hint)
+
         self.cam_fixed = QRadioButton("Fija (usa la vista actual del visor)")
         self.cam_rotation = QRadioButton("Rotación 360°")
-        self.cam_trajectory = QRadioButton("Trayectoria (vistas capturadas)")
+        self.cam_trajectory = QRadioButton("Trayectoria (recorre las vistas de la sección 5)")
         self.cam_fixed.setChecked(True)
         group = QButtonGroup(box)
         for b in (self.cam_fixed, self.cam_rotation, self.cam_trajectory):
@@ -406,14 +486,24 @@ class MainWindow(QMainWindow):
         form.addRow("Elevación:", self.rot_elevation)
         lay.addWidget(self.rotation_box)
 
-        # Trayectoria
-        self.trajectory_box = QWidget()
-        tlay = QVBoxLayout(self.trajectory_box)
-        tlay.setContentsMargins(20, 0, 0, 0)
-        tlay.addWidget(QLabel(
-            "Mueve la cámara con el mouse y pulsa «Agregar vista». "
-            "Doble clic en una vista para ir a ella."
-        ))
+        return box
+
+    def _build_views_group(self) -> QGroupBox:
+        box = QGroupBox("5. Animación por vistas")
+        tlay = QVBoxLayout(box)
+        hint = QLabel(
+            "Cada vista guarda la cámara y la posición, rotación y escala de las piezas. Coloca las "
+            "piezas, pulsa «Agregar vista», muévelas y agrega otra: el video pasa de una a la "
+            "siguiente. Para corregir una, ve a ella (doble clic), haz el cambio y pulsa «Actualizar»."
+        )
+        hint.setWordWrap(True)
+        tlay.addWidget(hint)
+        self.move_pieces = QCheckBox("Mover las piezas entre vistas")
+        self.move_pieces.setChecked(True)
+        tlay.addWidget(self.move_pieces)
+        camera_hint = QLabel("Para que la cámara también cambie, elige «Trayectoria» en la sección 4.")
+        camera_hint.setWordWrap(True)
+        tlay.addWidget(camera_hint)
         self.keyframe_list = QListWidget()
         self.keyframe_list.setMaximumHeight(130)
         self.keyframe_list.itemDoubleClicked.connect(self._go_to_keyframe)
@@ -421,20 +511,21 @@ class MainWindow(QMainWindow):
         btns = QGridLayout()
         for i, (text, slot) in enumerate([
             ("Agregar vista", self._add_keyframe),
-            ("Eliminar", self._remove_keyframe),
+            ("Actualizar", self._update_keyframe),
+            ("Ir a la vista", self._go_to_keyframe),
             ("Subir", lambda: self._move_keyframe(-1)),
             ("Bajar", lambda: self._move_keyframe(1)),
+            ("Eliminar", self._remove_keyframe),
             ("Limpiar", self._clear_keyframes),
         ]):
             b = QPushButton(text)
             b.clicked.connect(slot)
             btns.addWidget(b, i // 3, i % 3)
         tlay.addLayout(btns)
-        lay.addWidget(self.trajectory_box)
         return box
 
     def _build_transform_group(self) -> QGroupBox:
-        box = QGroupBox("5. Transformación de toda la escena (inicial → final)")
+        box = QGroupBox("6. Transformación de toda la escena (inicial → final)")
         box.setCheckable(True)
         box.setChecked(False)
         self.transform_box = box
@@ -442,7 +533,7 @@ class MainWindow(QMainWindow):
         return box
 
     def _build_preview_group(self) -> QGroupBox:
-        box = QGroupBox("6. Vista previa")
+        box = QGroupBox("7. Vista previa")
         self.preview_box = box
         lay = QVBoxLayout(box)
 
@@ -473,7 +564,7 @@ class MainWindow(QMainWindow):
         return box
 
     def _build_export_group(self) -> QGroupBox:
-        box = QGroupBox("7. Exportación")
+        box = QGroupBox("8. Exportación")
         form = QFormLayout(box)
         self.fps = QSpinBox()
         self.fps.setRange(1, 120)
@@ -496,6 +587,7 @@ class MainWindow(QMainWindow):
         res.addWidget(self.height_box)
         self.loop_gif = QCheckBox("Repetir GIF en bucle")
         self.loop_gif.setChecked(True)
+        self.loop_gif.toggled.connect(lambda *_: self._schedule_commit())
 
         self.export_btn = QPushButton("Exportar GIF / MP4 / WebM…")
         self.export_btn.setMinimumHeight(36)
@@ -517,7 +609,7 @@ class MainWindow(QMainWindow):
         for w in (self.rot_axis, self.rot_direction):
             w.currentIndexChanged.connect(self._on_settings_changed)
         for w in (self.cam_fixed, self.cam_rotation, self.cam_trajectory, self.transform_box,
-                  self.transparent_bg):
+                  self.transparent_bg, self.move_pieces):
             w.toggled.connect(self._on_settings_changed)
         for row in self.transform_rows:
             row.connect(self._on_settings_changed)
@@ -551,7 +643,7 @@ class MainWindow(QMainWindow):
             self.scene = Scene()
         node = node_from_pieces(Path(path).stem, pieces)
         self.scene.add_on_ground(node)
-        self._scene_changed(select=node.id, reset_camera=True)
+        self._scene_changed(select=[node.id], reset_camera=True)
 
     def _open_sequence(self) -> None:
         if self.scene.roots:
@@ -593,48 +685,155 @@ class MainWindow(QMainWindow):
         node = SceneNode(f"{Path(folder).name} ({len(files)} fotogramas)", frames=meshes)
         self.scene.add_on_ground(node)
         self._clear_keyframes()
-        self._scene_changed(select=node.id, reset_camera=True)
+        self._scene_changed(select=[node.id], reset_camera=True)
 
     def _clear_scene(self) -> None:
         if not self.scene.roots:
             return
-        answer = QMessageBox.question(self, "Vaciar escena", "¿Quitar todos los objetos de la escena?")
-        if answer != QMessageBox.Yes:
+        removable = self.scene.editable([r.id for r in self.scene.roots])
+        if not removable:
+            QMessageBox.information(self, "Vaciar escena", "Todos los objetos están bloqueados.")
+            return
+        question = "¿Quitar todos los objetos de la escena?"
+        if any(n.locked for n in self.scene.walk()):
+            question += " Los bloqueados se conservan."
+        if QMessageBox.question(self, "Vaciar escena", question) != QMessageBox.Yes:
             return
         self._stop_preview()
-        self.scene = Scene()
-        self._clear_keyframes()
-        self._scene_changed(select=None)
+        for node in removable:
+            self.scene.remove(node)
+        if not self.scene.roots:
+            self._clear_keyframes()
+        self._scene_changed()
+
+    def _selected_nodes(self) -> list[SceneNode]:
+        """Lo seleccionado que se puede editar: sin lo bloqueado ni las piezas
+        cuyo grupo también está seleccionado."""
+        return self.scene.editable(self.selected_ids)
 
     def _selected_node(self) -> SceneNode | None:
-        return self.scene.find(self.selected_id) if self.selected_id is not None else None
+        """El nodo seleccionado, solo si es uno."""
+        nodes = self._selected_nodes()
+        return nodes[0] if len(nodes) == 1 else None
 
     def _duplicate_selected(self) -> None:
-        node = self._selected_node()
-        if node is None or node.is_sequence:
+        nodes = [n for n in self._selected_nodes() if not n.is_sequence]
+        if not nodes:
             return
         self._stop_preview()
-        clone = self.scene.duplicate(node)
-        self._scene_changed(select=clone.id)
+        # Todas las copias se desplazan lo mismo, para conservar el conjunto.
+        offset = side_offset(nodes)
+        clones = [self.scene.duplicate(n, offset) for n in nodes]
+        self._scene_changed(select=[c.id for c in clones])
 
     def _delete_selected(self) -> None:
-        node = self._selected_node()
-        if node is None:
+        nodes = self._selected_nodes()
+        if not nodes:
             return
         self._stop_preview()
-        parent = node.parent
-        self.scene.remove(node)
+        parent = nodes[0].parent if len(nodes) == 1 else None
+        for node in nodes:
+            self.scene.remove(node)
         still_there = parent is not None and self.scene.find(parent.id) is not None
-        self._scene_changed(select=parent.id if still_there else None)
+        self._scene_changed(select=[parent.id] if still_there else [])
 
-    def _scene_changed(self, select: int | None = None, reset_camera: bool = False) -> None:
+    def _scene_changed(self, select: list[int] | None = None, reset_camera: bool = False) -> None:
         """Tras cambiar la estructura de la escena: redibuja todo."""
-        self.selected_id = select
+        self.selected_ids = list(select or [])
         self._rebuild_viewer()
         self._refresh_tree()
         if reset_camera and not self.scene.is_empty:
             self.viewer.reset_camera(bounds=self.scene.bounds(animated=False))
             self.viewer.render()
+        self._commit_history()
+
+    # ------------------------------------------------------------------ #
+    # Deshacer / rehacer
+    # ------------------------------------------------------------------ #
+    def _setting_widgets(self) -> list[QWidget]:
+        """Controles de configuración que forman parte del historial."""
+        widgets = [
+            self.bg_color, self.model_color, self.show_edges, self.transparent_bg, self.show_ground,
+            self.cam_fixed, self.cam_rotation, self.cam_trajectory,
+            self.rot_axis, self.rot_turns, self.rot_direction, self.rot_elevation, self.move_pieces,
+            self.transform_box, self.fps, self.duration, self.width_box, self.height_box, self.loop_gif,
+        ]
+        return widgets + [b for row in self.transform_rows for b in row.boxes]
+
+    def _capture_state(self) -> tuple:
+        values = []
+        for w in self._setting_widgets():
+            if isinstance(w, ColorButton):
+                values.append(w.color)
+            elif isinstance(w, QComboBox):
+                values.append(w.currentIndex())
+            elif isinstance(w, QAbstractSpinBox):
+                values.append(w.value())
+            else:
+                values.append(w.isChecked())
+        return self.scene.snapshot(), tuple(self.views), tuple(values)
+
+    def _restore_state(self, state: tuple) -> None:
+        self._stop_preview()
+        scene, views, values = state
+        self.scene = Scene.from_snapshot(scene)
+        self.views = list(views)
+        for w, value in zip(self._setting_widgets(), values):
+            w.blockSignals(True)
+            if isinstance(w, ColorButton):
+                w.set_color(value)
+            elif isinstance(w, QComboBox):
+                w.setCurrentIndex(value)
+            elif isinstance(w, QAbstractSpinBox):
+                w.setValue(value)
+            elif value or not isinstance(w, QRadioButton):
+                w.setChecked(value)  # los demás botones de radio se apagan solos
+            w.blockSignals(False)
+        self.bg_color.setEnabled(not self.transparent_bg.isChecked())
+        self._update_camera_widgets()
+        row = self.keyframe_list.currentRow()
+        self._refresh_keyframe_list(min(row, len(self.views) - 1))
+        # Se conserva la selección de lo que sigue existiendo.
+        self.selected_ids = [i for i in self.selected_ids if self.scene.find(i) is not None]
+        self._rebuild_viewer()
+        self._refresh_tree()
+        self.history_timer.stop()
+        self._update_history_actions()
+
+    def _schedule_commit(self) -> None:
+        self.history_timer.start()
+
+    def _commit_history(self) -> None:
+        self.history_timer.stop()
+        self.history.commit(self._capture_state())
+        self._update_history_actions()
+
+    def _update_history_actions(self) -> None:
+        self.undo_action.setEnabled(self.history.can_undo)
+        self.redo_action.setEnabled(self.history.can_redo)
+
+    def _flush_edits(self) -> bool:
+        """Guarda los cambios aún sin registrar. False si no se puede cambiar el
+        historial ahora (a mitad de un arrastre)."""
+        if self.gizmo is not None and self.gizmo._pressing_down:
+            return False
+        focused = QApplication.focusWidget()
+        if isinstance(focused, QAbstractSpinBox):
+            focused.interpretText()  # número escrito sin pulsar Enter
+        self._commit_history()
+        return True
+
+    def _undo(self) -> None:
+        if self._flush_edits():
+            state = self.history.undo()
+            if state is not None:
+                self._restore_state(state)
+
+    def _redo(self) -> None:
+        if self._flush_edits():
+            state = self.history.redo()
+            if state is not None:
+                self._restore_state(state)
 
     # ------------------------------------------------------------------ #
     # Lista de objetos (árbol)
@@ -658,27 +857,56 @@ class MainWindow(QMainWindow):
             for c in node.children:
                 add(c, item)
             item.setExpanded(True)
-            if node.id == self.selected_id:
+            if node.id in self.selected_ids:
                 item.setSelected(True)
-                self.tree.setCurrentItem(item)
+                self.tree.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
 
         for root in self.scene.roots:
             add(root, None)
         self.tree.blockSignals(False)
+        self._update_lock_marks()
         self._update_object_editor()
         self._update_scene_info()
 
-    def _on_tree_item_changed(self, item: QTreeWidgetItem, _col: int) -> None:
+    def _update_lock_marks(self) -> None:
+        """Marca la casilla de lo bloqueado y atenúa su nombre (y el de las
+        piezas de un grupo bloqueado)."""
+        self.tree.blockSignals(True)
+        for item in self.tree.findItems("*", Qt.MatchWildcard | Qt.MatchRecursive):
+            node = self.scene.find(item.data(0, NODE_ID_ROLE))
+            item.setCheckState(1, Qt.Checked if node.locked else Qt.Unchecked)
+            group = QPalette.Disabled if node.effective_locked() else QPalette.Active
+            item.setForeground(0, self.tree.palette().brush(group, QPalette.Text))
+        self.tree.blockSignals(False)
+
+    def _locks_changed(self) -> None:
+        self._update_lock_marks()
+        self._update_object_editor()
+        self._attach_gizmo()
+        self._commit_history()
+
+    def _toggle_lock_selected(self) -> None:
+        nodes = self.scene.topmost(self.selected_ids)
+        lock = not all(n.locked for n in nodes)
+        for node in nodes:
+            node.locked = lock
+        self._locks_changed()
+
+    def _on_tree_item_changed(self, item: QTreeWidgetItem, col: int) -> None:
         node = self.scene.find(item.data(0, NODE_ID_ROLE))
         if node is None:
+            return
+        if col == 1:
+            node.locked = item.checkState(1) == Qt.Checked
+            self._locks_changed()
             return
         node.visible = item.checkState(0) == Qt.Checked
         self._rebuild_viewer()
         self._update_scene_info()
+        self._commit_history()
 
     def _on_tree_selection(self) -> None:
-        items = self.tree.selectedItems()
-        self.selected_id = items[0].data(0, NODE_ID_ROLE) if items else None
+        self.selected_ids = [i.data(0, NODE_ID_ROLE) for i in self.tree.selectedItems()]
         self._update_object_editor()
         self._attach_gizmo()
 
@@ -701,13 +929,46 @@ class MainWindow(QMainWindow):
     # Editor del objeto seleccionado
     # ------------------------------------------------------------------ #
     def _update_object_editor(self) -> None:
-        node = self._selected_node()
-        self.object_box.setEnabled(node is not None)
-        self.duplicate_btn.setEnabled(node is not None and not node.is_sequence)
-        self.delete_btn.setEnabled(node is not None)
-        if node is None:
-            self.object_name.setText("Selecciona un objeto o una pieza en la lista.")
+        nodes = self._selected_nodes()
+        self.object_box.setEnabled(bool(nodes))
+        self.duplicate_btn.setEnabled(any(not n.is_sequence for n in nodes))
+        self.delete_btn.setEnabled(bool(nodes))
+        chosen = self.scene.topmost(self.selected_ids)
+        self.lock_btn.setEnabled(bool(chosen))
+        self.lock_btn.setText(
+            "Desbloquear" if chosen and all(n.locked for n in chosen) else "Bloquear")
+        # Con varios elementos solo tiene sentido un valor común para la
+        # posición (el centro del conjunto) y el color.
+        single = len(nodes) == 1
+        self.pos_label.setText("Posición" if single or not nodes else "Centro")
+        for box in self.rot_row.boxes + self.scale_row.boxes:
+            box.setEnabled(single)
+        self.node_anim_box.setEnabled(single)
+        if not nodes:
+            if not chosen:
+                text = "Selecciona un objeto o una pieza en la lista."
+            elif any(n.locked for n in chosen):
+                text = "Bloqueado: pulsa «Desbloquear» para editarlo."
+            else:
+                text = "Bloqueado: desbloquea su grupo, o sus piezas, para editarlo."
+            self.object_name.setText(text)
             return
+        self.node_color.set_color(nodes[0].effective_color(self.model_color.color))
+        self.inherit_color_btn.setEnabled(any(n.color is not None for n in nodes))
+        if not single:
+            self.object_name.setText(
+                f"<b>{len(nodes)} elementos seleccionados</b> — se mueven y rotan juntos. "
+                "Para editar escala o animación, selecciona uno solo.")
+            self.pos_row.set_value(bounds_center(nodes_bounds(nodes)))
+            self._shown_center = np.array(self.pos_row.value())
+            self.rot_row.set_value((0.0, 0.0, 0.0))
+            self.scale_row.set_value((1.0, 1.0, 1.0))
+            self.node_anim_box.blockSignals(True)
+            self.node_anim_box.setChecked(False)
+            self.node_anim_box.blockSignals(False)
+            _rows_from_settings(TransformSettings(), self.node_anim_rows)
+            return
+        node = nodes[0]
         kind = "Grupo de piezas" if node.is_group else (
             "Secuencia de fotogramas" if node.is_sequence else "Pieza" if node.parent else "Objeto")
         self.object_name.setText(f"<b>{node.name}</b> — {kind}")
@@ -715,18 +976,25 @@ class MainWindow(QMainWindow):
         self.pos_row.set_value(p.translation)
         self.rot_row.set_value(p.rotation_deg)
         self.scale_row.set_value(p.scale)
-        self.node_color.set_color(node.effective_color(self.model_color.color))
-        self.inherit_color_btn.setEnabled(node.color is not None)
         self.node_anim_box.blockSignals(True)
         self.node_anim_box.setChecked(node.animation.enabled)
         self.node_anim_box.blockSignals(False)
         _rows_from_settings(node.animation, self.node_anim_rows)
 
     def _on_placement_edited(self, *_) -> None:
-        node = self._selected_node()
-        if node is None:
+        nodes = self._selected_nodes()
+        if not nodes:
             return
-        node.placement = Placement(self.pos_row.value(), self.rot_row.value(), self.scale_row.value())
+        if len(nodes) == 1:
+            nodes[0].placement = Placement(
+                self.pos_row.value(), self.rot_row.value(), self.scale_row.value())
+        else:
+            # Respecto de lo mostrado (redondeado), para no mover los otros ejes.
+            center = np.array(self.pos_row.value())
+            delta = np.eye(4)
+            delta[:3, 3] = center - self._shown_center
+            self._shown_center = center
+            move_nodes(nodes, delta)
         self._placement_changed()
 
     def _on_node_anim_edited(self, *_) -> None:
@@ -737,16 +1005,16 @@ class MainWindow(QMainWindow):
         self._on_settings_changed()
 
     def _on_node_color_picked(self) -> None:
-        node = self._selected_node()
-        if node is not None:
-            node.color = self.node_color.color
-            self._rebuild_viewer()
-            self._update_object_editor()
+        self._set_selected_color(self.node_color.color)
 
     def _on_node_color_reset(self) -> None:
-        node = self._selected_node()
-        if node is not None:
-            node.color = None
+        self._set_selected_color(None)
+
+    def _set_selected_color(self, color: str | None) -> None:
+        nodes = self._selected_nodes()
+        if nodes:
+            for node in nodes:
+                node.color = color
             self._rebuild_viewer()
             self._update_object_editor()
 
@@ -808,6 +1076,7 @@ class MainWindow(QMainWindow):
         else:
             self._apply_rest_matrices()
         self._schedule_thumbnail()
+        self._schedule_commit()
 
     def _update_ground(self, *_) -> None:
         self.viewer.remove_actor("suelo")
@@ -830,8 +1099,25 @@ class MainWindow(QMainWindow):
     # Seleccionar con un clic en el visor
     # ------------------------------------------------------------------ #
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
-        if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+        if obj is not self.viewer.interactor:  # un campo numérico
+            if event.type() == QEvent.ShortcutOverride and any(
+                    event.keyCombination() == key[0]
+                    for action in (self.undo_action, self.redo_action) for key in action.shortcuts()):
+                event.ignore()  # que lo reciba la ventana y no el texto del campo
+                return True
+            return super().eventFilter(obj, event)
+        if self._area_event(event):
+            return True  # VTK no lo recibe: con Ctrl giraría la cámara
+        if event.type() in (QEvent.MouseButtonRelease, QEvent.Wheel):
+            QTimer.singleShot(0, self._on_view_moved)
+        if (event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick)
+                and event.button() == Qt.LeftButton):
             self._press_pos = event.position()
+            self._shift_click = bool(event.modifiers() & Qt.ShiftModifier)
+            if self._shift_click:
+                # Shift + clic agrega o quita de la selección y Shift + arrastrar
+                # desplaza la vista, aunque empiecen sobre una flecha o un anillo.
+                self._release_gizmo_handle()
             # Sobre una flecha o anillo, hasta un arrastre corto es mover la pieza.
             on_gizmo = self.gizmo is not None and self.gizmo._selected_actor is not None
             self._click_slack = 1 if on_gizmo else QApplication.startDragDistance()
@@ -839,13 +1125,94 @@ class MainWindow(QMainWindow):
               and self._press_pos is not None):
             moved = (event.position() - self._press_pos).manhattanLength()
             pos, self._press_pos = event.position(), None
+            toggle = self._shift_click
             if moved <= self._click_slack:
                 # Después de que VTK termine de procesar el clic.
-                QTimer.singleShot(0, lambda: self._select_at(pos.x(), pos.y()))
+                QTimer.singleShot(0, lambda: self._select_at(pos.x(), pos.y(), toggle))
         return super().eventFilter(obj, event)
 
-    def _select_at(self, x: float, y: float) -> None:
-        """Selecciona la pieza visible en ese punto; en el vacío no hace nada."""
+    # ------------------------------------------------------------------ #
+    # Área de selección (Ctrl + arrastrar)
+    # ------------------------------------------------------------------ #
+    def _area_event(self, event) -> bool:
+        """Procesa el evento si es parte de un área de selección."""
+        kind = event.type()
+        if kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
+            mods = event.modifiers()
+            if (event.button() == Qt.LeftButton and mods & Qt.ControlModifier
+                    and not mods & Qt.ShiftModifier):
+                self._area_start = event.position()
+                self._press_pos = None
+        if self._area_start is None:
+            return False
+        if kind == QEvent.MouseMove:
+            start, pos = self._area_start, event.position()
+            dragged = (pos - start).manhattanLength() > QApplication.startDragDistance()
+            if not self.preview_active and (self._area_actor is not None or dragged):
+                self._draw_area(self._display_rect(start, pos))
+        elif kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            start, self._area_start = self._area_start, None
+            if self._area_actor is not None:
+                self.viewer.renderer.RemoveViewProp(self._area_actor)
+                self._area_actor = None
+                self._select_area(self._display_rect(start, event.position()))
+        return kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick,
+                        QEvent.MouseMove, QEvent.MouseButtonRelease)
+
+    def _display_rect(self, a, b) -> tuple[float, float, float, float]:
+        """Rectángulo (x0, y0, x1, y1) en píxeles de VTK entre dos puntos de Qt."""
+        widget = self.viewer.interactor
+        ratio = widget.devicePixelRatioF()
+        xs = sorted(p.x() * ratio for p in (a, b))
+        ys = sorted((widget.height() - 1 - p.y()) * ratio for p in (a, b))
+        # Un arrastre recto no encierra nada: al menos un píxel de ancho y alto.
+        return xs[0], ys[0], max(xs[1], xs[0] + 1), max(ys[1], ys[0] + 1)
+
+    def _draw_area(self, rect: tuple[float, float, float, float]) -> None:
+        # Se dibuja con VTK porque Qt no puede pintar encima del visor.
+        if self._area_actor is None:
+            self._area_actor = vtk.vtkActor2D()
+            self._area_actor.SetMapper(vtk.vtkPolyDataMapper2D())
+            prop = self._area_actor.GetProperty()
+            prop.SetColor(pv.Color("#f0ad4e").float_rgb)
+            prop.SetLineWidth(2)
+            self.viewer.renderer.AddViewProp(self._area_actor)
+        x0, y0, x1, y1 = rect
+        corners = np.array([[x0, y0, 0], [x1, y0, 0], [x1, y1, 0], [x0, y1, 0]], float)
+        self._area_actor.GetMapper().SetInputData(pv.PolyData(corners, lines=[5, 0, 1, 2, 3, 0]))
+        self.viewer.render()
+
+    def _select_area(self, rect: tuple[float, float, float, float]) -> None:
+        """Selecciona las piezas visibles y sin bloquear que toca el área, también
+        las tapadas por otras. Si no toca ninguna, quita la selección."""
+        x0, y0, x1, y1 = rect
+        ren = self.viewer.renderer
+        corners = []  # las 8 esquinas en la escena, en el orden que pide VTK
+        for x, y in ((x0, y0), (x0, y1), (x1, y0), (x1, y1)):
+            for depth in (0.0, 1.0):
+                ren.SetDisplayPoint(x, y, depth)
+                ren.DisplayToWorld()
+                p = np.array(ren.GetWorldPoint())
+                corners.append(p / p[3])
+        corners = np.array(corners)
+        ids = {
+            leaf.id for leaf in self.scene.visible_leaves()
+            if not leaf.effective_locked()
+            and frustum_touches(leaf.frames[0], leaf.world_matrix(animated=False), corners)
+        }
+        self.tree.blockSignals(True)
+        self.tree.clearSelection()
+        for item in self.tree.findItems("*", Qt.MatchWildcard | Qt.MatchRecursive):
+            if item.data(0, NODE_ID_ROLE) in ids:
+                item.setSelected(True)
+                self.tree.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
+        self.tree.blockSignals(False)
+        self.tree.viewport().update()
+        self._on_tree_selection()
+
+    def _select_at(self, x: float, y: float, toggle: bool = False) -> None:
+        """Selecciona la pieza visible en ese punto (con ``toggle``, la agrega o
+        la quita de la selección); en el vacío no hace nada."""
         if self.preview_active or not self.actors:
             return
         widget = self.viewer.interactor
@@ -859,15 +1226,18 @@ class MainWindow(QMainWindow):
         picked = picker.GetActor()
         for leaf_id, actor in self.actors.items():
             if actor is picked:
-                self._select_node(leaf_id)
+                if self.scene.find(leaf_id).effective_locked():
+                    return
+                self._select_node(leaf_id, toggle)
                 return
 
-    def _select_node(self, node_id: int) -> None:
+    def _select_node(self, node_id: int, toggle: bool = False) -> None:
         pending = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
         while pending:
             item = pending.pop()
             if item.data(0, NODE_ID_ROLE) == node_id:
-                self.tree.setCurrentItem(item)  # actualiza el editor y las flechas
+                mode = QItemSelectionModel.Toggle if toggle else QItemSelectionModel.ClearAndSelect
+                self.tree.setCurrentItem(item, 0, mode)  # actualiza el editor y las flechas
                 self.tree.scrollToItem(item)
                 return
             pending.extend(item.child(i) for i in range(item.childCount()))
@@ -882,20 +1252,31 @@ class MainWindow(QMainWindow):
         self.viewer.remove_actor("seleccion")
         self.gizmo_rest.clear()
 
+    def _release_gizmo_handle(self) -> None:
+        """Suelta la flecha o anillo bajo el cursor, para que no capte el clic."""
+        gizmo = self.gizmo
+        if gizmo is None or gizmo._selected_actor is None:
+            return
+        for handles in (gizmo._arrows, gizmo._circles):
+            if gizmo._selected_actor in handles:
+                index = handles.index(gizmo._selected_actor)
+                gizmo._selected_actor.prop.color = gizmo._axes_colors[index]
+        gizmo._selected_actor = None
+
     def _attach_gizmo(self) -> None:
-        """Muestra un recuadro y el control de mover/rotar en el objeto
-        seleccionado (no durante la vista previa)."""
+        """Muestra un recuadro en cada elemento seleccionado y un único control de
+        mover/rotar para todos (no durante la vista previa)."""
         self._detach_gizmo()
-        node = self._selected_node()
-        if node is None or self.preview_active or not node.effective_visible():
+        selected = self._selected_nodes()
+        nodes = [n for n in selected if any(leaf.id in self.actors for leaf in n.leaves())]
+        if not nodes or self.preview_active:
             self.viewer.render()
             return
-        leaves = [leaf for leaf in node.leaves() if leaf.id in self.actors]
-        if not leaves:
-            return
-        bounds = node.world_bounds(animated=False)
+        leaves = [leaf for n in nodes for leaf in n.leaves() if leaf.id in self.actors]
+        bounds = nodes_bounds(nodes)
+        boxes = [pv.Box(bounds=n.world_bounds(animated=False)).outline() for n in nodes]
         outline = self.viewer.add_mesh(
-            pv.Box(bounds=bounds).outline(), color="#f0ad4e", line_width=2,
+            pv.merge(boxes) if len(boxes) > 1 else boxes[0], color="#f0ad4e", line_width=2,
             name="seleccion", pickable=False, reset_camera=False,
         )
         if self.gizmo_check.isChecked():
@@ -908,7 +1289,9 @@ class MainWindow(QMainWindow):
                 return float(np.linalg.norm(b[1::2] - b[0::2]))
 
             scene_size = diagonal(self.scene.bounds(animated=False))
-            scale = max(0.6, 0.15 * scene_size / max(diagonal(bounds), 1e-9))
+            # Entre varios elementos separados no hace falta que sobresalgan: con
+            # el tamaño del conjunto se saldrían de la vista.
+            scale = max(0.6 if len(nodes) == 1 else 0.3, 0.15 * scene_size / max(diagonal(bounds), 1e-9))
             self.gizmo = self.viewer.add_affine_transform_widget(
                 outline,
                 origin=tuple(bounds_center(bounds)),
@@ -954,17 +1337,15 @@ class MainWindow(QMainWindow):
         self.viewer.render()
 
     def _gizmo_release(self) -> None:
-        """Al soltar: guarda el movimiento en la colocación del objeto."""
-        node = self._selected_node()
+        """Al soltar: guarda el movimiento en la colocación de lo seleccionado."""
+        nodes = self._selected_nodes()
         delta = self._gizmo_delta()
-        if node is None or delta is None or np.allclose(delta, np.eye(4)):
+        if not nodes or delta is None or np.allclose(delta, np.eye(4)):
             return
-        new_world = delta @ node.world_matrix(animated=False)
-        parent_world = node.parent.world_matrix(animated=False) if node.parent else np.eye(4)
-        local = np.linalg.inv(parent_world) @ new_world
-        node.placement = Placement.from_matrix(local, node.pivot())
+        move_nodes(nodes, delta)
         self._update_object_editor()
         self._placement_changed()
+        self._commit_history()
 
     # ------------------------------------------------------------------ #
     # Vista previa
@@ -983,6 +1364,7 @@ class MainWindow(QMainWindow):
         else:
             self._update_frame_label(self.frame_slider.value())
         self._schedule_thumbnail()
+        self._schedule_commit()
 
     def _user_camera(self) -> CameraPose:
         """La vista libre del usuario (la guardada si hay vista previa activa)."""
@@ -1044,11 +1426,7 @@ class MainWindow(QMainWindow):
         if self.preview_active:
             self.preview_active = False
             if self.saved_camera is not None:
-                cam = self.viewer.camera
-                cam.position = self.saved_camera.position
-                cam.focal_point = self.saved_camera.focal_point
-                cam.up = self.saved_camera.view_up
-                self.viewer.renderer.reset_camera_clipping_range()
+                self._set_pose(self.saved_camera)
             self.saved_camera = None
             self._apply_rest_matrices()
         self.frame_slider.blockSignals(True)
@@ -1086,39 +1464,86 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     def _update_camera_widgets(self) -> None:
         self.rotation_box.setVisible(self.cam_rotation.isChecked())
-        self.trajectory_box.setVisible(self.cam_trajectory.isChecked())
 
     def _current_pose(self) -> CameraPose:
         cam = self.viewer.camera
         return CameraPose(tuple(cam.position), tuple(cam.focal_point), tuple(cam.up))
 
+    def _set_pose(self, pose: CameraPose) -> None:
+        cam = self.viewer.camera
+        cam.position, cam.focal_point, cam.up = pose.position, pose.focal_point, pose.view_up
+        self.viewer.renderer.reset_camera_clipping_range()
+
+    def _apply_view(self, name: str) -> None:
+        """Orienta la cámara en una vista estándar y encuadra la escena. «Libre»
+        deja la cámara donde está."""
+        if name == FREE_VIEW:
+            return
+        self._stop_preview()
+        cam = self.viewer.camera
+        self._set_pose(standard_view_camera(name, cam.focal_point, cam.distance))
+        bounds = self.scene.bounds(animated=False)
+        if bounds is not None:
+            self.viewer.reset_camera(bounds=bounds)
+        self.viewer.render()
+        self._schedule_thumbnail()
+
+    def _on_view_moved(self) -> None:
+        """Tras mover la cámara: el selector muestra la vista estándar en la que
+        quedó o, si no es ninguna, «Libre»."""
+        if self.preview_active:
+            return
+        self.view_combo.setCurrentText(_view_name(self._current_pose()))
+        self._schedule_thumbnail()
+
     def _add_keyframe(self) -> None:
-        pose = self._current_pose()
-        self.trajectory.append(pose)
-        self._refresh_keyframe_list(len(self.trajectory) - 1)
+        self.views.append(self._capture_view())
+        self._refresh_keyframe_list(len(self.views) - 1)
+
+    def _capture_view(self) -> ViewKeyframe:
+        """La cámara y las piezas tal como se ven ahora en el visor (también a
+        mitad de la vista previa)."""
+        placements = self.scene.placements()
+        animator = self._animator() if self.preview_active else None
+        if animator is not None:
+            t = linear_time(self.frame_slider.value(), animator.total)
+            placements.update(animator.placements(t))
+        return ViewKeyframe(self._current_pose(), placements)
+
+    def _update_keyframe(self) -> None:
+        row = self.keyframe_list.currentRow()
+        if row >= 0:
+            self.views[row] = self._capture_view()
+            self._refresh_keyframe_list(row)
 
     def _remove_keyframe(self) -> None:
         row = self.keyframe_list.currentRow()
         if row >= 0:
-            del self.trajectory[row]
-            self._refresh_keyframe_list(min(row, len(self.trajectory) - 1))
+            del self.views[row]
+            self._refresh_keyframe_list(min(row, len(self.views) - 1))
 
     def _move_keyframe(self, delta: int) -> None:
         row = self.keyframe_list.currentRow()
         new = row + delta
-        if row < 0 or not 0 <= new < len(self.trajectory):
+        if row < 0 or not 0 <= new < len(self.views):
             return
-        self.trajectory[row], self.trajectory[new] = self.trajectory[new], self.trajectory[row]
+        self.views[row], self.views[new] = self.views[new], self.views[row]
         self._refresh_keyframe_list(new)
 
     def _clear_keyframes(self) -> None:
-        self.trajectory.clear()
+        self.views.clear()
         self._refresh_keyframe_list(-1)
 
     def _refresh_keyframe_list(self, select: int) -> None:
         self.keyframe_list.clear()
-        for i, p in enumerate(self.trajectory, start=1):
-            self.keyframe_list.addItem(f"Vista {i}: pos {_fmt_vec(p.position)}")
+        for i, view in enumerate(self.views):
+            text = f"Vista {i + 1}: cámara {_view_name(view.pose).lower()}"
+            if i > 0:
+                before = self.views[i - 1].placements
+                moved = sum(node_id in before and not same_placement(before[node_id], p)
+                            for node_id, p in view.placements.items())
+                text += f" · {moved} elemento(s) cambian" if moved else " · piezas sin cambios"
+            self.keyframe_list.addItem(text)
         if select >= 0:
             self.keyframe_list.setCurrentRow(select)
         self._on_settings_changed()
@@ -1127,11 +1552,14 @@ class MainWindow(QMainWindow):
         row = self.keyframe_list.currentRow()
         if row < 0:
             return
-        pose = self.trajectory[row]
-        cam = self.viewer.camera
-        cam.position, cam.focal_point, cam.up = pose.position, pose.focal_point, pose.view_up
-        self.viewer.renderer.reset_camera_clipping_range()
-        self.viewer.render()
+        view = self.views[row]
+        self._stop_preview()
+        self._set_pose(view.pose)
+        self.scene.set_placements(view.placements)
+        self._update_object_editor()
+        self._placement_changed()
+        self._on_view_moved()
+        self._commit_history()
 
     # ------------------------------------------------------------------ #
     # Exportación
@@ -1160,7 +1588,8 @@ class MainWindow(QMainWindow):
                 clockwise=self.rot_direction.currentText() == "Horario",
                 elevation_deg=self.rot_elevation.value(),
             ),
-            trajectory=list(self.trajectory),
+            trajectory=[v.pose for v in self.views],
+            piece_views=[v.placements for v in self.views] if self.move_pieces.isChecked() else [],
             transform=_settings_from_rows(self.transform_box.isChecked(), self.transform_rows),
         )
 
@@ -1229,6 +1658,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         self.play_timer.stop()
         self.thumb_timer.stop()
+        self.history_timer.stop()
         self._detach_gizmo()
         self.viewer.close()
         super().closeEvent(event)

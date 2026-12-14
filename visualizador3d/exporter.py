@@ -22,7 +22,7 @@ from .animation import (
     transform_matrix,
     union_bounds,
 )
-from .scene import Scene
+from .scene import Placement, Scene, placement_tracks, placements_at
 
 # progress(fotogramas_hechos, total) -> False para cancelar
 ProgressCallback = Callable[[int, int], bool]
@@ -59,8 +59,9 @@ class SceneAnimator:
     """Lleva una escena (plotter + un actor por pieza visible) al estado de un
     fotograma.
 
-    La matriz de cada pieza es: transformación global de la escena (sección 4)
-    · colocación y animación propia de sus grupos · las de la pieza. Se usa
+    La matriz de cada pieza es: transformación global de la escena ·
+    colocación (fija, o la que corresponda entre las vistas clave) y animación
+    propia de sus grupos · las de la pieza. Se usa
     para exportar y para la vista previa, así ambos muestran lo mismo.
     """
 
@@ -74,19 +75,29 @@ class SceneAnimator:
         self.fixed_camera = fixed_camera
         self.total = config.total_frames
         self.leaves = self.scene.visible_leaves()
+        self.tracks = placement_tracks(config.piece_views) if len(config.piece_views) > 1 else {}
         self.center = bounds_center(self.scene.bounds(animated=False))
         self.bounds = self._animation_bounds()
 
     def global_matrix(self, t: float) -> np.ndarray:
         return transform_matrix(self.config.transform, self.center, t)
 
+    def placements(self, t: float) -> dict[int, Placement]:
+        """Colocación de las piezas que se mueven entre las vistas clave."""
+        return placements_at(self.tracks, t)
+
     def _animation_bounds(self) -> tuple[float, ...]:
         """Caja que envuelve toda la escena durante la animación, para que la
         rotación 360° encuadre todo el recorrido."""
         boxes = []
-        for t in self.SAMPLES:
-            g = self.global_matrix(t)
-            boxes += [transform_bounds(leaf.world_bounds(t), g) for leaf in self.leaves]
+        samples = set(self.SAMPLES)
+        if self.tracks:  # las posiciones extremas están en las vistas clave
+            last = len(self.config.piece_views) - 1
+            samples |= {i / last for i in range(last + 1)}
+        for t in sorted(samples):
+            g, placed = self.global_matrix(t), self.placements(t)
+            boxes += [transform_bounds(leaf.world_bounds(t, placements=placed), g)
+                      for leaf in self.leaves]
         return union_bounds(boxes)
 
     def add_actors(self, plotter: pv.Plotter, show_edges: bool | None = None) -> dict[int, object]:
@@ -107,7 +118,7 @@ class SceneAnimator:
         config, total = self.config, self.total
         frame = min(max(frame, 0), total - 1)
         t = linear_time(frame, total)
-        g = self.global_matrix(t)
+        g, placed = self.global_matrix(t), self.placements(t)
 
         for leaf in self.leaves:
             actor = actors.get(leaf.id)
@@ -118,7 +129,7 @@ class SceneAnimator:
                 mapper = actor.GetMapper()
                 if mapper.GetInput() is not mesh:
                     mapper.SetInputData(mesh)
-            actor.user_matrix = g @ leaf.world_matrix(t)
+            actor.user_matrix = g @ leaf.world_matrix(t, placements=placed)
 
         if config.camera_mode is CameraMode.ROTATION:
             pose = rotation_camera(self.bounds, config.rotation, loop_time(frame, total), plotter.camera.view_angle)
