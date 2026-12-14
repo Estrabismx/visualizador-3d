@@ -10,8 +10,9 @@ os.environ.setdefault("QT_API", "pyside6")
 
 import numpy as np
 import pyvista as pv
+import vtk
 from pyvistaqt import QtInteractor
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -50,6 +51,7 @@ from .animation import (
     RotationSettings,
     TransformSettings,
     bounds_center,
+    closest_point_on_axis,
 )
 from .exporter import (
     ExportCancelled,
@@ -222,6 +224,9 @@ class MainWindow(QMainWindow):
         self.viewer.set_background("#ffffff")
         self.viewer.add_axes()
         splitter.addWidget(self.viewer.interactor)
+        # Clic (sin arrastrar) sobre una pieza del visor: la selecciona.
+        self._press_pos = None
+        self.viewer.interactor.installEventFilter(self)
 
         panel = QWidget()
         layout = QVBoxLayout(panel)
@@ -281,6 +286,10 @@ class MainWindow(QMainWindow):
         self.tree.itemChanged.connect(self._on_tree_item_changed)
         self.tree.itemSelectionChanged.connect(self._on_tree_selection)
         lay.addWidget(self.tree)
+        hint = QLabel("Haz clic en una pieza, en el visor o en la lista, para moverla por separado. "
+                      "Selecciona el grupo en la lista para mover todo junto.")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
 
         btns = QHBoxLayout()
         self.duplicate_btn = QPushButton("Duplicar")
@@ -699,7 +708,7 @@ class MainWindow(QMainWindow):
         if node is None:
             self.object_name.setText("Selecciona un objeto o una pieza en la lista.")
             return
-        kind = "Grupo (archivo con piezas)" if node.is_group else (
+        kind = "Grupo de piezas" if node.is_group else (
             "Secuencia de fotogramas" if node.is_sequence else "Pieza" if node.parent else "Objeto")
         self.object_name.setText(f"<b>{node.name}</b> — {kind}")
         p = node.placement
@@ -818,6 +827,52 @@ class MainWindow(QMainWindow):
         self.viewer.render()
 
     # ------------------------------------------------------------------ #
+    # Seleccionar con un clic en el visor
+    # ------------------------------------------------------------------ #
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            self._press_pos = event.position()
+            # Sobre una flecha o anillo, hasta un arrastre corto es mover la pieza.
+            on_gizmo = self.gizmo is not None and self.gizmo._selected_actor is not None
+            self._click_slack = 1 if on_gizmo else QApplication.startDragDistance()
+        elif (event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton
+              and self._press_pos is not None):
+            moved = (event.position() - self._press_pos).manhattanLength()
+            pos, self._press_pos = event.position(), None
+            if moved <= self._click_slack:
+                # Después de que VTK termine de procesar el clic.
+                QTimer.singleShot(0, lambda: self._select_at(pos.x(), pos.y()))
+        return super().eventFilter(obj, event)
+
+    def _select_at(self, x: float, y: float) -> None:
+        """Selecciona la pieza visible en ese punto; en el vacío no hace nada."""
+        if self.preview_active or not self.actors:
+            return
+        widget = self.viewer.interactor
+        ratio = widget.devicePixelRatioF()
+        picker = vtk.vtkCellPicker()
+        picker.SetTolerance(0.001)
+        picker.PickFromListOn()
+        for actor in self.actors.values():
+            picker.AddPickList(actor)
+        picker.Pick(x * ratio, (widget.height() - 1 - y) * ratio, 0, self.viewer.renderer)
+        picked = picker.GetActor()
+        for leaf_id, actor in self.actors.items():
+            if actor is picked:
+                self._select_node(leaf_id)
+                return
+
+    def _select_node(self, node_id: int) -> None:
+        pending = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        while pending:
+            item = pending.pop()
+            if item.data(0, NODE_ID_ROLE) == node_id:
+                self.tree.setCurrentItem(item)  # actualiza el editor y las flechas
+                self.tree.scrollToItem(item)
+                return
+            pending.extend(item.child(i) for i in range(item.childCount()))
+
+    # ------------------------------------------------------------------ #
     # Mover/rotar con el mouse
     # ------------------------------------------------------------------ #
     def _detach_gizmo(self) -> None:
@@ -846,15 +901,42 @@ class MainWindow(QMainWindow):
         if self.gizmo_check.isChecked():
             outline.user_matrix = np.eye(4)
             self.gizmo_rest = {leaf.id: leaf.world_matrix(animated=False) for leaf in leaves}
+            # Flechas que sobresalen del objeto y, en piezas pequeñas de un
+            # conjunto grande, con un tamaño mínimo para poder agarrarlas.
+            def diagonal(b) -> float:
+                b = np.asarray(b, float)
+                return float(np.linalg.norm(b[1::2] - b[0::2]))
+
+            scene_size = diagonal(self.scene.bounds(animated=False))
+            scale = max(0.6, 0.15 * scene_size / max(diagonal(bounds), 1e-9))
             self.gizmo = self.viewer.add_affine_transform_widget(
                 outline,
                 origin=tuple(bounds_center(bounds)),
-                scale=0.6,  # flechas que sobresalen del objeto, fáciles de agarrar
-                line_radius=0.012,
+                scale=scale,
+                line_radius=0.02,
                 interact_callback=lambda *_: QTimer.singleShot(0, self._gizmo_drag),
                 release_callback=lambda *_: QTimer.singleShot(0, self._gizmo_release),
             )
+            # PyVista mueve según el tamaño del objeto e ignora la distancia de
+            # la cámara: una pieza pequeña de un conjunto grande casi no se
+            # movería. Se reemplaza para que la flecha siga al cursor.
+            gizmo = self.gizmo
+            gizmo._get_world_coord_trans = lambda iren: self._arrow_drag_point(gizmo, iren)
         self.viewer.render()
+
+    def _arrow_drag_point(self, gizmo, interactor) -> np.ndarray:
+        """Punto del eje de la flecha agarrada más cercano al cursor."""
+        x, y = interactor.GetEventPosition()
+        ren = self.viewer.renderer
+        ends = []
+        for depth in (0.0, 1.0):
+            ren.SetDisplayPoint(x, y, depth)
+            ren.DisplayToWorld()
+            p = np.array(ren.GetWorldPoint())
+            ends.append(p[:3] / p[3])
+        origin = np.asarray(gizmo.origin, float)
+        axis = np.asarray(gizmo.axes[gizmo._arrows.index(gizmo._selected_actor)], float)
+        return closest_point_on_axis(origin, axis, ends[0], ends[1] - ends[0])
 
     def _gizmo_delta(self) -> np.ndarray | None:
         outline = self.viewer.actors.get("seleccion")

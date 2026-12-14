@@ -261,11 +261,15 @@ def _clone(node: SceneNode) -> SceneNode:
     return clone
 
 
-def node_from_pieces(name: str, pieces: list[tuple[str, pv.PolyData]]) -> SceneNode:
-    """Nodo para un archivo: hoja si tiene una pieza, grupo si tiene varias."""
+def node_from_pieces(name: str, pieces: list[tuple[str, pv.PolyData | list]]) -> SceneNode:
+    """Nodo para un archivo: hoja si tiene una pieza, grupo si tiene varias.
+    Una pieza que a su vez es una lista de piezas se agrega como subgrupo."""
     if len(pieces) == 1:
         return SceneNode(name, frames=[pieces[0][1]])
     group = SceneNode(name)
     for piece_name, mesh in pieces:
-        group.add_child(SceneNode(piece_name, frames=[mesh]))
+        if isinstance(mesh, list):
+            group.add_child(node_from_pieces(piece_name, mesh))
+        else:
+            group.add_child(SceneNode(piece_name, frames=[mesh]))
     return group

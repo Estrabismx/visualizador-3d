@@ -2,6 +2,7 @@ pyvista>=0.49
 pyvistaqt>=0.14
 PySide6>=6.12
 trimesh>=5.2
+cascadio>=0.1.1
 imageio>=2.38
 imageio-ffmpeg>=0.8
 numpy>=2.5

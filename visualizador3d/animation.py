@@ -138,6 +138,17 @@ def camera_distance(bounds: tuple[float, ...], view_angle_deg: float = 30.0) -> 
     return radius / math.sin(math.radians(view_angle_deg / 2.0)) * 1.05
 
 
+def closest_point_on_axis(origin, axis, ray_start, ray_dir) -> np.ndarray:
+    """Punto de la recta ``origin + s·axis`` más cercano a un rayo (el cursor)."""
+    axis = axis / np.linalg.norm(axis)
+    ray = ray_dir / np.linalg.norm(ray_dir)
+    cos = float(axis @ ray)
+    # Si el eje apunta casi hacia la cámara el resultado se dispararía: se acota.
+    sin2 = max(1.0 - cos * cos, 0.01)
+    to_start = ray_start - origin
+    return origin + axis * (float(to_start @ axis) - cos * float(to_start @ ray)) / sin2
+
+
 def bounds_center(bounds: tuple[float, ...]) -> np.ndarray:
     b = np.asarray(bounds, dtype=float)
     return (b[0::2] + b[1::2]) / 2.0

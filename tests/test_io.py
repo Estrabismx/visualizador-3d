@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 import pyvista as pv
@@ -5,7 +7,9 @@ from PIL import Image
 
 from visualizador3d.animation import AnimationConfig, CameraMode, CameraPose
 from visualizador3d.exporter import ExportCancelled, export_animation
-from visualizador3d.loader import list_sequence, load_mesh
+from visualizador3d.loader import _split_solids, list_sequence, load_mesh, load_pieces
+
+STEP_FILE = Path(__file__).parent / "data" / "ensamblaje.step"
 
 
 @pytest.mark.parametrize("ext", [".stl", ".obj", ".ply", ".vtp"])
@@ -27,6 +31,62 @@ def test_load_trimesh_formats(tmp_path, ext):
     trimesh.creation.icosphere().export(p)
     m = load_mesh(p)
     assert m.n_points > 0 and m.n_cells > 0
+
+
+@pytest.mark.parametrize("name", ["pieza ñ.step", "PIEZA.STP"])
+def test_load_step_in_millimetres(tmp_path, name):
+    p = tmp_path / name
+    p.write_bytes(STEP_FILE.read_bytes())
+    m = load_mesh(p)
+    assert m.n_cells > 0
+    x0, x1, y0, y1, z0, z1 = m.bounds
+    assert np.allclose([x1 - x0, y1 - y0, z1 - z0], [60, 215, 140], atol=0.1)
+    assert list_sequence(tmp_path) == [p]
+
+
+def test_step_pieces_keep_names_and_placement():
+    pieces = dict(load_pieces(STEP_FILE))
+    assert len(pieces) == 4
+    assert {"Base", "Tuerca", "Perno ñ"} <= set(pieces)
+    assert not any(n.isdigit() for n in pieces)
+    assert np.allclose(pieces["Base"].bounds, [-5, 5, -10, 10, -15, 15], atol=1e-3)
+    assert np.allclose(pieces["Tuerca"].center, [0, 200, 50], atol=1e-3)
+
+
+def _joined(*parts):
+    """Una sola malla con las piezas una tras otra, como la entrega el conversor."""
+    return pv.merge([p.triangulate() for p in parts], merge_points=False)
+
+
+def test_split_solids_in_contact():
+    solids = _split_solids(_joined(pv.Cube(), pv.Cube(center=(1, 0, 0)), pv.Cube(center=(0, 1, 0))))
+    assert [tuple(np.round(s.center, 3)) for s in solids] == [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    assert all(np.isclose(s.volume, 1) for s in solids)
+
+
+def test_split_solids_keeps_cavity_with_its_solid():
+    cavity = pv.Cube(x_length=0.5, y_length=0.5, z_length=0.5).triangulate()
+    cavity = pv.PolyData(cavity.points, np.insert(cavity.faces.reshape(-1, 4)[:, :0:-1], 0, 3, axis=1).ravel())
+    solids = _split_solids(_joined(pv.Cube(), cavity, pv.Cube(center=(5, 0, 0))))
+    assert [s.n_cells for s in solids] == [24, 12]
+
+
+def test_split_solids_leaves_open_surfaces_together():
+    plane = pv.Plane(i_resolution=1, j_resolution=1)
+    assert len(_split_solids(_joined(plane, plane.translate((0, 0, 5))))) == 1
+
+
+def test_nested_pieces_become_subgroup():
+    from visualizador3d.scene import node_from_pieces
+    node = node_from_pieces("a", [("b", pv.Cube()), ("c", [("d", pv.Cube()), ("e", pv.Cube())])])
+    assert [c.is_group for c in node.children] == [False, True] and len(node.leaves()) == 3
+
+
+def test_invalid_step(tmp_path):
+    bad = tmp_path / "malo.step"
+    bad.write_text("basura")
+    with pytest.raises(ValueError, match="STEP"):
+        load_pieces(bad)
 
 
 def test_load_errors(tmp_path):

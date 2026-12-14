@@ -76,3 +76,11 @@ def test_transform_bounds():
     m = np.eye(4)
     m[:3, 3] = (5, 0, 0)
     assert np.allclose(transform_bounds(BOUNDS, m), (4, 6, -1, 1, -1, 1))
+
+
+def test_closest_point_on_axis_follows_cursor():
+    from visualizador3d.animation import closest_point_on_axis
+    camera = np.array([300.0, 200.0, 100.0])
+    target = np.array([10.0, 0.0, 37.0])  # punto del eje Z que pasa por (10, 0, 5)
+    p = closest_point_on_axis(np.array([10.0, 0, 5]), np.array([0.0, 0, 1]), camera, target - camera)
+    assert np.allclose(p, target)

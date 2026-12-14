@@ -9,7 +9,8 @@ exporta animaciones como **GIF**, **MP4** o **WebM**.
 Haz **doble clic en `abrir_app.bat`**.
 
 La primera vez tarda unos minutos porque crea el entorno virtual (`.venv`) e
-instala las dependencias. Después, la app se abre directamente.
+instala las dependencias. Después, la app se abre directamente (si una
+actualización agrega dependencias, se instalan solas al abrirla).
 
 > Requiere tener Python instalado (probado con Python 3.14).
 
@@ -28,7 +29,7 @@ python -m venv .venv
 | Lenguaje | Python |
 | Tipo de app | App de escritorio (GUI) con PySide6 + pyvistaqt |
 | Motor de render | PyVista (VTK) |
-| Entrada | Archivos de modelos 3D: STL, OBJ, PLY y GLB/GLTF y otros (vía trimesh) |
+| Entrada | Archivos de modelos 3D: STL, OBJ, PLY, GLB/GLTF y otros (vía trimesh), y STEP (vía cascadio/OpenCASCADE) |
 | Animación por fotogramas | Carpeta con varios archivos; la secuencia se estira a la duración del video |
 | Rotación 360° | Eje (X/Y/Z), número de vueltas, sentido y elevación configurables |
 | Trayectoria de cámara | El usuario captura vistas (keyframes) con el mouse y se interpolan |
@@ -41,7 +42,7 @@ python -m venv .venv
 | Vista previa | Reproducir/pausar en el visor, slider de tiempo y miniatura del fotograma exportado |
 | Fondo transparente | Casilla en Apariencia; disponible en GIF y WebM (MP4 no admite transparencia) |
 | Varios objetos | Se agregan varios archivos a la misma escena, apoyados en el suelo (Z=0) y uno al lado del otro |
-| Piezas | Los objetos con nombre de un archivo (nodos GLB/GLTF, objetos `o` o grupos `g` de OBJ) se pueden mover por separado; árbol archivo → piezas |
+| Piezas | Los objetos con nombre de un archivo (nodos GLB/GLTF, objetos `o` o grupos `g` de OBJ, sólidos de STEP) se pueden mover por separado; árbol archivo → piezas |
 | Mover piezas | Con el mouse (flechas = mover, anillos = rotar) y con valores numéricos (posición, rotación, escala) |
 | Animación por pieza | Opcional, inicial → final, relativa a la posición colocada (vistas explosionadas) |
 | Por objeto o pieza | Color propio, mostrar/ocultar, eliminar, duplicar |
@@ -51,11 +52,15 @@ python -m venv .venv
 
 1. **Escena**:
    - «Agregar archivo…» (`.stl`, `.obj`, `.ply`, `.vtk`, `.vtp`, `.glb`, `.gltf`,
-     `.off`) suma un objeto a la escena, apoyado en el suelo y al lado de lo que
+     `.off`, `.step`, `.stp`) suma un objeto a la escena, apoyado en el suelo y al lado de lo que
      ya hay. Puedes agregar tantos como quieras.
-   - Si el archivo trae **piezas** (objetos con nombre en GLB/GLTF u OBJ), aparece
+   - Si el archivo trae **piezas** (objetos con nombre en GLB/GLTF u OBJ, sólidos en STEP), aparece
      como un grupo con sus piezas debajo. STL, PLY y OFF no tienen piezas con
      nombre: se cargan como un solo objeto.
+   - Los STEP se convierten a triángulos al abrirlos (los ensamblajes grandes
+     pueden tardar) y se cargan en milímetros. No se usan los colores del archivo.
+     Si una pieza del STEP contiene varios sólidos, aparece como un subgrupo y
+     cada sólido se puede mover por separado.
    - En la lista, la casilla muestra u oculta cada objeto o pieza; los botones
      «Duplicar», «Eliminar» y «Vaciar escena» actúan sobre la selección.
    - «Abrir carpeta de fotogramas…» **reemplaza la escena** por una secuencia
@@ -63,6 +68,8 @@ python -m venv .venv
      `frame_10`). La secuencia se reparte en toda la duración del video y no se
      combina con otros objetos.
 2. **Objeto seleccionado**:
+   - Selecciona una pieza con un **clic en el visor** o en la lista. Para mover
+     el archivo completo, selecciona el grupo en la lista.
    - En el visor aparece un recuadro naranja con flechas (arrastrar = mover) y
      anillos (arrastrar = rotar). Al mover un grupo se mueven todas sus piezas;
      al mover una pieza, solo ella.
